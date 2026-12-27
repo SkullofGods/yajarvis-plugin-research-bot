@@ -1,0 +1,21 @@
+[Unit]
+Description=YaJarvis isolated Sol provider
+After=network-online.target
+[Service]
+User=yajarvis-sol
+Group=yajarvis-sol
+LoadCredential=sol:/etc/yajarvis-sol.key
+RuntimeDirectory=yajarvis-sol
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I -B /opt/yajarvis-opencode/provider.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=128M
+TasksMax=16
+LimitCORE=0
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

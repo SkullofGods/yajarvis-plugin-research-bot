@@ -89,6 +89,8 @@ def configure():
     else:raise Failure('Проверьте название поискового сервиса')
     cfg['build']=ask('Разрешить сборку Python .pyz? y/n','y' if old.get('build') else 'n')=='y'
     cfg['poll']=True;cfg['hourly_limit']=10
+    for name in ('open_fallback','opencode'):
+        cfg[name]=old.get(name,False)
     os.umask(0o077)
     tmp=CONFIG.with_suffix('.new')
     with tmp.open('x') as f:json.dump(cfg,f)

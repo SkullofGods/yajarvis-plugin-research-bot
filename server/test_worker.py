@@ -74,6 +74,17 @@ class Tests(unittest.TestCase):
         with patch.object(w,'post',return_value={'results':[]}):self.jobs.process(self.jobs.tasks.get())
         self.assertIn('не дал источников',self.bot.messages[-1][1])
 
+    def test_sol_job(self):
+        self.cfg.update(models={'sol':'gpt-6.2-sol'},default='sol',opencode=True,open_fallback=True)
+        self.jobs.submit({'op':'develop','topic':'test','depth':1,'build':True})
+        with patch.object(w,'post',mock_api),patch.object(w,'sources_for',side_effect=w.Failure('Web HTTP 403')),\
+             patch.object(w,'open_sources',return_value=[dict(title='Test',date='',text='A',url='https://example.org')]),\
+             patch.object(w,'code_project',return_value={'__main__.py':'print(123)'}) as code:
+            self.jobs.process(self.jobs.tasks.get())
+        self.assertEqual(code.call_count,1)
+        self.assertIn('OpenCode Sol',self.bot.messages[1][1])
+        self.assertEqual(self.bot.messages[-1][2][0],'app.pyz')
+
     def test_http(self):
         with HTTPServer(('127.0.0.1',0),w.Handler) as srv:
             srv.jobs=self.jobs

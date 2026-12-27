@@ -2,9 +2,11 @@
 import collections
 import datetime
 import hmac
+import html
 import io
 import ipaddress
 import json
+from pathlib import Path
 import queue
 import re
 import secrets
@@ -138,6 +140,47 @@ def build_python(files):
     return archive({n:v for n,v in files.items() if n.endswith(('.py','.json','.txt','.html','.css','.js','.csv'))})
 
 
+def open_sources(query):
+    # Fixed public indexes only; never fetch an arbitrary user- or model-supplied URL.
+    term=urllib.parse.quote(query[:220])
+    endpoints=[('wiki','https://ru.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch='+term+
+                '&gsrlimit=3&prop=extracts&exintro=1&explaintext=1&exchars=2200&format=json'),
+               ('works','https://api.openalex.org/works?per_page=4&select=title,doi,id,publication_date,abstract_inverted_index&search='+term),
+               ('crossref','https://api.crossref.org/works?rows=3&select=title,URL,abstract&query='+term)]
+    for source,url in endpoints:
+        try:
+            req=urllib.request.Request(url,headers={'User-Agent':'YaJarvisResearch/1.1 (https://github.com/SkullofGods)'})
+            with urllib.request.build_opener(NoRedirect).open(req,timeout=9) as resp: data=json.loads(resp.read(1400000))
+            if source=='wiki':
+                for page in data.get('query',{}).get('pages',{}).values():
+                    if page.get('extract'):
+                        yield {'title':page['title'],'url':'https://ru.wikipedia.org/?curid='+str(int(page['pageid'])),
+                               'date':'','text':page['extract'][:2400]}
+            elif source=='works':
+                for page in data.get('results',[]):
+                    tokens=sorted((p,word) for word,positions in (page.get('abstract_inverted_index') or {}).items() for p in positions)
+                    link=page.get('doi') or page['id']
+                    if tokens and link.startswith(('https://doi.org/','https://openalex.org/')):
+                        yield {'title':str(page['title'])[:200],'url':link,'date':page.get('publication_date') or '',
+                               'text':' '.join(w for _,w in tokens)[:2800]}
+            else:
+                for page in data['message']['items']:
+                    if page.get('abstract') and page['URL'].startswith('https://doi.org/'):
+                        yield {'title':page['title'][0][:200],'url':page['URL'],'date':'',
+                               'text':html.unescape(re.sub('<[^>]*>',' ',page['abstract']))[:2800]}
+        except (OSError,ValueError,IndexError,KeyError,TypeError,AttributeError):continue
+
+
+def code_project(topic,notes,build):
+    payload=json.dumps({'topic':topic,'notes':notes[:12000],'build':build},ensure_ascii=False).encode()+b'\n'
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(490);s.connect('/run/yajarvis-code/job.sock');s.sendall(payload)
+            with s.makefile('rb') as f:raw=f.read(900001)
+        return project_files(json.loads(raw))
+    except (ValueError,OSError,AttributeError):raise Failure('OpenCode не вернул проект') from None
+
+
 def sources_for(config,query):
     if config.get('tavily'):
         result=post('https://api.tavily.com/search',{'query':query[:390],'max_results':6,
@@ -187,14 +230,19 @@ class Agent:
             for q in plan.splitlines():
                 q=re.sub(r'^[\s*#\d.\-)]+','',q)[:390]
                 if q and q not in queries and len(queries)<depth:queries.append(q)
-        docs={};failures=[]
+        docs={};failures=[];use_open=False
         for i,q in enumerate(queries):
+            if len(docs)>=18:break
             stage(f'поиск {i+1} из {len(queries)}')
             try:
-                for row in sources_for(self.config,q):
-                    if row['url'] not in docs and len(docs)<18:
-                        row['id']=len(docs)+1;docs[row['url']]=row
-            except Failure as e:failures.append(str(e))
+                results=list(sources_for(self.config,q)) if not use_open else []
+            except Failure as e:
+                failures.append(str(e));results=[]
+                if self.config.get('open_fallback') and 'HTTP 403' in str(e):use_open=True
+            if use_open:results=open_sources(q)
+            for row in results:
+                if row['url'] not in docs and len(docs)<18:
+                    row['id']=len(docs)+1;docs[row['url']]=row
         if not docs and job['op']=='research':
             raise Failure(failures[0] if failures else 'Поиск не дал источников')
         rows=list(docs.values());notes=[]
@@ -212,18 +260,29 @@ class Agent:
         if failures:report+='\nОшибки части поиска: '+', '.join(sorted(set(failures)))
         output=[('report.md',report.encode())]
         status=f'{len(rows)} источников'
+        if use_open:
+            status+=' · резерв: Википедия и научные каталоги'
+            report+='\nРезервный поиск: Википедия, OpenAlex и Crossref.'
+            output[0]=('report.md',report.encode())
         if job['op']=='develop':
             stage('подготовка исходников')
             language='Python 3.10+, только стандартная библиотека, точка входа __main__.py.' if job['build'] else 'Язык по задаче.'
             prompt=('Создай законченный компактный проект. '+language+' Добавь README.md с запуском и примерами. '
                     'Верни только JSON вида {"files":{"путь":"текст"}}, до 24 файлов. Без исполняемых вложений и секретов.')
-            files=project_files(json_reply(self.ask(prompt,{'задача':topic,'выводы':summary},10000)))
+            files=None
+            if self.config.get('opencode') and job['model']=='sol':
+                stage('разработка в OpenCode')
+                try:
+                    files=code_project(topic,summary,job['build'])
+                    status+=' · OpenCode Sol'
+                except Failure:status+=' · OpenCode недоступен, резервная генерация'
+            if not files:files=project_files(json_reply(self.ask(prompt,{'задача':topic,'выводы':summary},10000)))
             output.append(('sources.zip',archive(files)))
             if job['build']:
                 stage('сборка Python')
                 try:
                     output.append(('app.pyz',build_python(files)))
-                    status+=' · Python собран, синтаксис проверен, запуск не выполнялся'
+                    status+=' · Python собран, проверен синтаксис'
                 except Failure as e:status+=' · '+str(e)+', отправляю исходники'
         return status+'\n\n'+summary[:2600],output
 

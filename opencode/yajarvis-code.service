@@ -1,0 +1,21 @@
+[Unit]
+Description=YaJarvis ephemeral OpenCode jobs
+Requires=docker.service yajarvis-sol.service
+After=docker.service yajarvis-sol.service
+[Service]
+RuntimeDirectory=yajarvis-code
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 -I -B /opt/yajarvis-opencode/runner.py
+ExecStopPost=-/usr/bin/docker rm -f yajarvis-sol-job
+Restart=on-failure
+RestartSec=10
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=128M
+LimitCORE=0
+UMask=0077
+[Install]
+WantedBy=multi-user.target
