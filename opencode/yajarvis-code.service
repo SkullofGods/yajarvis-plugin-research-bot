@@ -4,6 +4,8 @@ Requires=docker.service yajarvis-sol.service
 After=docker.service yajarvis-sol.service
 [Service]
 RuntimeDirectory=yajarvis-code
+StateDirectory=yajarvis-code
+StateDirectoryMode=0700
 RuntimeDirectoryMode=0755
 ExecStart=/usr/bin/python3 -I -B /opt/yajarvis-opencode/runner.py
 ExecStopPost=-/usr/bin/docker rm -f yajarvis-sol-job

@@ -1,4 +1,5 @@
 """YaJarvis worker. All jobs and generated files are transient, including failed deliveries."""
+import base64
 import collections
 import datetime
 import hmac
@@ -112,8 +113,8 @@ def archive(files):
 
 def project_files(obj):
     files=obj.get('files')
-    if not isinstance(files,dict) or not 1<=len(files)<=24:
-        raise Failure('Модель не вернула проект из 1–24 файлов')
+    if not isinstance(files,dict) or not 1<=len(files)<=100:
+        raise Failure('Модель не вернула проект из 1–100 файлов')
     used=set()
     for path,body in files.items():
         parts=path.split('/')
@@ -123,9 +124,55 @@ def project_files(obj):
             or path.casefold() in used or path.lower().endswith(('.exe','.dll','.lnk','.url','.scr','.pif','.desktop','.com'))):
             raise Failure('Отклонён небезопасный путь или тип файла')
         used.add(path.casefold())
-    if sum(len(v.encode()) for v in files.values())>500000:
-        raise Failure('Проект больше 500 КБ')
+    if sum(len(v.encode()) for v in files.values())>1500000:
+        raise Failure('Исходники больше 1,5 МБ')
     return files
+
+
+def compiled_zip(items):
+    if not isinstance(items,dict) or not 1<=len(items)<=128:raise Failure('Нет результатов сборки')
+    buf=io.BytesIO();used=set();total=0
+    with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED,compresslevel=2) as z:
+        for name,encoded in items.items():
+            if (len(name)>180 or name.casefold() in used or not isinstance(encoded,str)
+                or any(not re.fullmatch(r'[\w-][\w.\-]{0,90}',p) or p.endswith('.') or '..' in p
+                       or re.fullmatch(r'(con|aux|prn|nul|com[1-9]|lpt[1-9])',p.split('.')[0],re.I) for p in name.split('/'))):
+                raise Failure('Небезопасное имя результата')
+            used.add(name.casefold());body=base64.b64decode(encoded,validate=True);total+=len(body)
+            if total>10000000 or not body:raise Failure('Размер сборки вне лимита')
+            item=zipfile.ZipInfo(name);item.create_system=3
+            item.external_attr=(0o100755 if body.startswith((b'\x7fELF',b'#!')) else 0o100644)<<16
+            z.writestr(item,body,compress_type=zipfile.ZIP_DEFLATED,compresslevel=2)
+    return buf.getvalue()
+
+
+def chunks(text):
+    while text:
+        if len(text)<=3500:yield text;break
+        pos=text.rfind('\n',0,3500)
+        if pos<1000:pos=text.rfind(' ',0,3500)
+        if pos<1000:pos=3500
+        yield text[:pos];text=text[pos:].lstrip()
+
+
+def article(topic,text):
+    nodes=[]
+    for line in text.splitlines():
+        if not line.strip():continue
+        tag='h4' if line.startswith('#') else 'p'
+        line=line.lstrip('# ').strip()
+        if line.startswith(('https://','http://')) and not re.search(r'\s',line):
+            nodes.append({'tag':'p','children':[{'tag':'a','attrs':{'href':line},'children':[line]}]})
+        else:nodes.append({'tag':tag,'children':[line]})
+    content=json.dumps(nodes,ensure_ascii=False)
+    if len(content.encode())>63000:raise Failure('Слишком длинная статья')
+    def api(method,**params):
+        return post('https://api.telegra.ph/'+method,urllib.parse.urlencode(params).encode(),
+                    'Telegraph',timeout=20,content_type='application/x-www-form-urlencoded')['result']
+    key=api('createAccount',short_name='YaJarvis')['access_token']
+    link=api('createPage',access_token=key,title=topic[:180],content=content)['url']
+    if not link.startswith('https://telegra.ph/'):raise Failure('Неверный адрес статьи')
+    return link
 
 
 def build_python(files):
@@ -175,9 +222,14 @@ def code_project(topic,notes,build):
     payload=json.dumps({'topic':topic,'notes':notes[:12000],'build':build},ensure_ascii=False).encode()+b'\n'
     try:
         with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(490);s.connect('/run/yajarvis-code/job.sock');s.sendall(payload)
-            with s.makefile('rb') as f:raw=f.read(900001)
-        return project_files(json.loads(raw))
+            s.settimeout(690);s.connect('/run/yajarvis-code/job.sock');s.sendall(payload)
+            with s.makefile('rb') as f:raw=f.read(20000001)
+        obj=json.loads(raw);files=project_files(obj)
+        built=None
+        if build and obj.get('artifacts'):
+            try:built=compiled_zip(obj['artifacts'])
+            except (Failure,ValueError):pass
+        return files,built,bool(obj.get('limit'))
     except (ValueError,OSError,AttributeError):raise Failure('OpenCode не вернул проект') from None
 
 
@@ -222,6 +274,25 @@ class Agent:
 
     def work(self,job,stage):
         topic,depth=job['topic'],job['depth']
+        if job['op']=='develop':
+            files=built=None;limit=False
+            if self.config.get('opencode') and job['model']=='sol':
+                stage('OpenCode · разработка и проверка')
+                try:files,built,limit=code_project(topic,'',job['build'])
+                except Failure:pass
+            if not files:
+                stage('резервная генерация')
+                files=project_files(json_reply(self.ask('Разработай проект на указанном языке. Верни только JSON: '
+                    '{"files":{"путь":"содержимое"}}. Добавь README.md. Без секретов и бинарных файлов.',topic,10000)))
+            output=[('sources.zip',archive(files))]
+            if job['build'] and not built and '__main__.py' in files:
+                try:built=archive_binary_python(files)
+                except Failure:pass
+            if built:output.append(('build.zip',built))
+            title=' '.join(topic.split())[:110]
+            state='Исходники и сборка' if built else 'Сборка не удалась, приложены исходники' if job['build'] else 'Исходники'
+            if limit and not built:state='Сборка превысила 10 МБ или 128 файлов. Только исходники'
+            return f'{state} · {title}',output
         queries=[topic[:390]]
         if depth>1:
             stage('план поиска')
@@ -258,33 +329,17 @@ class Agent:
         links='\n'.join(f"[{d['id']}] {d['title']} {d['date']}\n{d['url']}" for d in rows)
         report=f'# {topic}\n\n{summary}\n\n## Источники ({len(rows)})\n{links}\n'
         if failures:report+='\nОшибки части поиска: '+', '.join(sorted(set(failures)))
-        output=[('report.md',report.encode())]
-        status=f'{len(rows)} источников'
         if use_open:
-            status+=' · резерв: Википедия и научные каталоги'
             report+='\nРезервный поиск: Википедия, OpenAlex и Crossref.'
-            output[0]=('report.md',report.encode())
-        if job['op']=='develop':
-            stage('подготовка исходников')
-            language='Python 3.10+, только стандартная библиотека, точка входа __main__.py.' if job['build'] else 'Язык по задаче.'
-            prompt=('Создай законченный компактный проект. '+language+' Добавь README.md с запуском и примерами. '
-                    'Верни только JSON вида {"files":{"путь":"текст"}}, до 24 файлов. Без исполняемых вложений и секретов.')
-            files=None
-            if self.config.get('opencode') and job['model']=='sol':
-                stage('разработка в OpenCode')
-                try:
-                    files=code_project(topic,summary,job['build'])
-                    status+=' · OpenCode Sol'
-                except Failure:status+=' · OpenCode недоступен, резервная генерация'
-            if not files:files=project_files(json_reply(self.ask(prompt,{'задача':topic,'выводы':summary},10000)))
-            output.append(('sources.zip',archive(files)))
-            if job['build']:
-                stage('сборка Python')
-                try:
-                    output.append(('app.pyz',build_python(files)))
-                    status+=' · Python собран, проверен синтаксис'
-                except Failure as e:status+=' · '+str(e)+', отправляю исходники'
-        return status+'\n\n'+summary[:2600],output
+        if job.get('article'):
+            stage('публикация Telegraph')
+            try:return topic[:160]+'\n'+article(topic,report.split('\n',1)[1]),[]
+            except (Failure,KeyError,TypeError,ValueError,AttributeError):report='Telegraph недоступен.\n\n'+report
+        return report,[]
+
+
+def archive_binary_python(files):
+    return compiled_zip({'app.pyz':base64.b64encode(build_python(files)).decode()})
 
 
 class Jobs:
@@ -320,7 +375,8 @@ class Jobs:
             while self.times and now-self.times[0]>3600:self.times.popleft()
             if len(self.times)>=self.config.get('hourly_limit',10):raise Failure('Достигнут лимит заданий за час')
             key=secrets.token_hex(3)
-            try:self.tasks.put_nowait(dict(id=key,op=op,chat=chat,model=model,depth=depth,build=build,topic=topic))
+            try:self.tasks.put_nowait(dict(id=key,op=op,chat=chat,model=model,depth=depth,build=build,topic=topic,
+                                           article=op=='research' and data.get('article') is True))
             except queue.Full:raise Failure('Очередь заполнена') from None
             self.times.append(now);self.history[key]='в очереди'
             if len(self.history)>40:self.history.popitem(last=False)
@@ -332,12 +388,14 @@ class Jobs:
             with self.lock:self.history[key]=label
         try:
             stage('начинаю')
-            self.bot.deliver(chat,f"#{key} · {MODES[job['op']]} · {job['model']}\n{job['topic'][:360]}")
-            if job['op']!='test':
+            if job['op']=='test':self.bot.deliver(chat,'Связь с YaJarvis установлена.')
+            else:
                 summary,files=Agent(self.config,job).work(job,stage)
                 stage('доставка')
-                self.bot.deliver(chat,f'#{key} · {summary}')
-                for name,body in files:self.bot.deliver(chat,f'#{key} · {name}',(name,body))
+                if files:
+                    for i,(name,body) in enumerate(files):self.bot.deliver(chat,summary if i==0 else '',(name,body))
+                else:
+                    for part in chunks(summary):self.bot.deliver(chat,part)
             stage('доставлено')
         except Exception as error:
             message=str(error) if isinstance(error,Failure) else 'внутренняя ошибка'
@@ -361,17 +419,19 @@ def incoming(jobs,message):
     text=message.get('text','').strip()
     if not text:return
     first,_,topic=text.partition(' ');first=first.lower().split('@')[0]
-    op={'/research':'research','исследуй':'research','/develop':'develop','разработай':'develop',
-        '/build':'develop','/status':'status'}.get(first)
+    op={'/research':'research','исследуй':'research','/develop':'develop','разработай':'develop','/source':'develop',
+        '/article':'research','/build':'develop','/status':'status'}.get(first)
     if not op:
-        if first in ('/start','/help'):jobs.bot.send(chat,'/research тема · /develop проект · /build Python-проект · /status [id]. Перед темой можно указать luna, sol или astra.')
+        if first in ('/start','/help'):jobs.bot.send(chat,'/research тема — текст в чат. /article тема — публичная статья Telegraph. /source проект — исходники. /develop или /build проект — исходники и сборка. /status — статус.')
         return
     model='default'
     if topic.partition(' ')[0] in MODELS:model,_,topic=topic.partition(' ')
     try:
         r=jobs.submit({'op':op,'topic':topic,'model':model,'target':'dm' if chat==owner else 'group',
-                       'id':topic.strip() if op=='status' else None,'build':first=='/build'})
-        jobs.bot.send(chat,r['message']+' '+r.get('id',''))
+                       'id':topic.strip() if op=='status' else None,
+                       'build':first=='/build' or (op=='develop' and first!='/source' and bool(jobs.config.get('build'))),
+                       'article':first=='/article'})
+        if op=='status':jobs.bot.send(chat,r['message'])
     except Failure as exc:jobs.bot.send(chat,str(exc))
 
 

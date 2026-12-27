@@ -15,10 +15,13 @@ local function submit(op,topic,target,model)
   local url=address(trim(s.ip))
   if not url or trim(s.token)=='' then return 'Настройте адрес и токен исследователя.' end
   if topic and (#topic>3500 or trim(topic)=='') then return 'Уточните задание, до 3500 байт.' end
+  if op=='develop' and topic then
+    topic=topic:gsub('си плюс плюс','C++'):gsub('си плюсах','C++'):gsub('си шарп','C#')
+  end
   local data={op=op,topic=topic,target=target or (s.target=='В группу' and 'group' or 'dm'),
     model=model or ({Luna='luna',Sol='sol',Astra='astra'})[s.model] or 'default',
     depth=({['Кратко']=1,['Подробно']=5})[s.depth] or 3,build=op=='develop' and s.build==true,
-    id=op=='status' and last or nil}
+    article=op=='research' and s.article==true,id=op=='status' and last or nil}
   local ok,r=pcall(jarvis.fetch,url,{method='POST',timeout_ms=3500,headers={Authorization='Bearer '..trim(s.token),
     ['Content-Type']='application/json'},body=jarvis.json.encode(data)})
   if not ok then return 'Сервер не ответил. Проверьте статус перед повтором.' end

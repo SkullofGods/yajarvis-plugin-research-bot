@@ -17,6 +17,7 @@ chmod 644 client.py provider.py
 chmod 755 launch.sh
 install -m 755 terminal.sh /usr/local/bin/jarvis-code
 install -m 700 settings.py /usr/local/bin/jarvis-search
+install -m 700 sdk.py /usr/local/bin/jarvis-sdk
 install -m 644 yajarvis-sol.service /etc/systemd/system/
 install -m 644 yajarvis-code.service /etc/systemd/system/
 systemctl daemon-reload

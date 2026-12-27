@@ -48,9 +48,11 @@ class Tests(unittest.TestCase):
         self.assertNotIn('secret-task',str(self.jobs.history))
         self.assertTrue(all(x[0]==-45 for x in self.bot.messages))
         files=dict(row[2] for row in self.bot.messages if len(row)==3)
-        self.assertEqual(set(files),{'report.md','sources.zip','app.pyz'})
-        self.assertEqual(files['report.md'].count(b'https://example.org/one'),1)
-        with zipfile.ZipFile(io.BytesIO(files['app.pyz'])) as z:self.assertIn('__main__.py',z.namelist())
+        self.assertEqual(set(files),{'sources.zip','build.zip'})
+        self.assertEqual(len(self.bot.messages),2)
+        self.assertEqual(self.bot.messages[1][1],'')
+        with zipfile.ZipFile(io.BytesIO(files['build.zip'])) as bundle:
+            with zipfile.ZipFile(io.BytesIO(bundle.read('app.pyz'))) as z:self.assertIn('__main__.py',z.namelist())
 
     def test_telegram(self):
         def msg(user,chat,text):w.incoming(self.jobs,{'chat':{'id':chat},'from':{'id':user},'text':text})
@@ -58,7 +60,8 @@ class Tests(unittest.TestCase):
         msg(123,123,'/research luna sample');job=self.jobs.tasks.get();self.assertEqual(job['topic'],'sample')
         self.cfg['tavily']='test'
         with patch.object(w,'post',mock_api):self.jobs.process(job)
-        self.assertIn(b'https://example.org/t',self.bot.messages[-1][2][1])
+        self.assertEqual(len(self.bot.messages),1)
+        self.assertIn('https://example.org/t',self.bot.messages[-1][1])
         self.assertEqual(self.bot.messages[-1][0],123)
 
     def test_guards(self):
@@ -79,11 +82,26 @@ class Tests(unittest.TestCase):
         self.jobs.submit({'op':'develop','topic':'test','depth':1,'build':True})
         with patch.object(w,'post',mock_api),patch.object(w,'sources_for',side_effect=w.Failure('Web HTTP 403')),\
              patch.object(w,'open_sources',return_value=[dict(title='Test',date='',text='A',url='https://example.org')]),\
-             patch.object(w,'code_project',return_value={'__main__.py':'print(123)'}) as code:
+             patch.object(w,'code_project',return_value=({'main.c':'int main(){}'},b'archive',False)) as code:
             self.jobs.process(self.jobs.tasks.get())
         self.assertEqual(code.call_count,1)
-        self.assertIn('OpenCode Sol',self.bot.messages[1][1])
-        self.assertEqual(self.bot.messages[-1][2][0],'app.pyz')
+        self.assertEqual(self.bot.messages[-1][2],('build.zip',b'archive'))
+
+    def test_article(self):
+        w.incoming(self.jobs,{'chat':{'id':123},'from':{'id':123},'text':'/article Test'})
+        self.assertFalse(self.bot.messages)
+        with patch.object(w,'post',mock_api),patch.object(w,'article',return_value='https://telegra.ph/Test') as article:
+            self.jobs.process(self.jobs.tasks.get())
+        self.assertEqual(self.bot.messages,[(123,'Test\nhttps://telegra.ph/Test')])
+        self.assertEqual(article.call_args.args[1].count('https://example.org/one'),1)
+        self.assertEqual(''.join(w.chunks('А'*8100)),'А'*8100)
+        with self.assertRaises(w.Failure):w.compiled_zip({'../bad':'YWJj'})
+
+    def test_telegram_source_only(self):
+        w.incoming(self.jobs,{'chat':{'id':123},'from':{'id':123},'text':'/source Rust'})
+        with patch.object(w,'post',mock_api):self.jobs.process(self.jobs.tasks.get())
+        self.assertEqual(len(self.bot.messages),1)
+        self.assertEqual(self.bot.messages[0][2][0],'sources.zip')
 
     def test_http(self):
         with HTTPServer(('127.0.0.1',0),w.Handler) as srv:

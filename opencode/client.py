@@ -1,5 +1,7 @@
 """Inside the offline container: localhost to a single provider Unix socket."""
 import json
+import base64
+import shutil
 import os
 import pathlib
 import socket
@@ -32,14 +34,45 @@ class Local(socketserver.ThreadingTCPServer):
 def collect():
     files={};total=0
     for root,dirs,names in os.walk('/project'):
-        dirs[:]=[d for d in dirs if not d.startswith('.') and d not in ('__pycache__','node_modules','venv')]
+        dirs[:]=[d for d in dirs if not d.startswith('.') and d not in ('__pycache__','node_modules','venv','out','target','build','dist','CMakeFiles')]
         for name in names:
             p=pathlib.Path(root,name)
-            if name.startswith('.') or p.is_symlink() or not p.is_file() or p.suffix in ('.pyc','.pyz','.zip'):continue
+            if name.startswith('.') or p.is_symlink() or not p.is_file() or p.suffix in ('.pyc','.pyz','.zip','.class','.o','.a','.so','.jar','.exe','.dll'):continue
+            if p.stat().st_size>1000000:continue
+            try:body=p.read_text()
+            except UnicodeError:continue
+            if '\x00' in body:continue
             total+=p.stat().st_size
-            if total>500000 or len(files)>=24:raise ValueError('Too many files')
-            files[str(p.relative_to('/project'))]=p.read_text()
+            if total>1500000 or len(files)>=100:raise ValueError('Too many files')
+            files[str(p.relative_to('/project'))]=body
     return files
+
+
+def artifact():
+    out=pathlib.Path('/project/out')
+    if out.is_symlink():return {}
+    if pathlib.Path('build.sh').is_file() and not pathlib.Path('build.sh').is_symlink():
+        if out.exists():shutil.rmtree(out)
+        out.mkdir()
+        r=subprocess.run(['sh','build.sh'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=80)
+        if r.returncode:return {}
+    if not out.is_dir() or out.is_symlink():return {}
+    items={};total=0
+    for root,dirs,names in os.walk(out):
+        dirs[:]=[n for n in dirs if not n.startswith('.') and n not in ('node_modules','__pycache__')]
+        for name in names:
+            p=pathlib.Path(root,name)
+            if name.startswith('.') or p.is_symlink() or not p.is_file():continue
+            with p.open('rb') as inp:elf=inp.read(4)==b'\x7fELF'
+            if elf and p.stat().st_size>1000000:
+                subprocess.run(['strip','--strip-debug',str(p)],timeout=10,check=False,
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            size=p.stat().st_size
+            if not size:continue
+            total+=size
+            if total>10000000 or len(items)>=128:raise OverflowError
+            items[str(p.relative_to(out))]=base64.b64encode(p.read_bytes()).decode('ascii')
+    return items
 
 
 if __name__=='__main__':
@@ -57,10 +90,14 @@ if __name__=='__main__':
         threading.Thread(target=proxy.serve_forever,daemon=True).start()
         if interactive:
             raise SystemExit(subprocess.call(['opencode','--standalone']))
-        prompt=sys.stdin.read(80000)
-        result=subprocess.run(['opencode','run','--standalone','--model','routercheap/gpt-6.2-sol',prompt],
-            stdin=subprocess.DEVNULL,stdout=sys.stderr,timeout=450)
+        task=json.loads(sys.stdin.read(80000))
+        result=subprocess.run(['opencode','run','--standalone','--model','routercheap/gpt-6.2-sol',task['prompt']],
+            stdin=subprocess.DEVNULL,stdout=sys.stderr,timeout=365)
         if result.returncode:raise SystemExit(1)
         files=collect()
         if not files:raise SystemExit(2)
-        print(json.dumps({'files':files},ensure_ascii=False))
+        limit=False
+        try:built=artifact() if task.get('build') else {}
+        except OverflowError:built={};limit=True
+        except (OSError,ValueError,subprocess.TimeoutExpired):built={}
+        print(json.dumps({'files':files,'artifacts':built,'limit':limit},ensure_ascii=False))

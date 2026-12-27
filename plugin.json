@@ -1,5 +1,5 @@
 {
-  "id":"research-bot","name":"Исследователь · Telegram","version":"1.0.0","api":1,"kind":"lua","main":"main.lua","category":"productivity","icon":"icon.svg","min_core":"0.11.3",
+  "id":"research-bot","name":"Исследователь · Telegram","version":"1.1.0","api":1,"kind":"lua","main":"main.lua","category":"productivity","icon":"icon.svg","min_core":"0.11.3",
   "description":"Голосовые задания «исследуй» и «разработай». Свой сервер выполняет работу и отправляет отчёт или проект через Telegram.",
   "provides":["commands"],"permissions":["commands","network"],
   "network_allow":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"],
@@ -10,7 +10,8 @@
     {"key":"target","label":"Куда отправлять","type":"select","options":["Лично","В группу"],"default":"Лично"},
     {"key":"model","label":"Модель для голосовых задач","type":"select","options":["По настройкам сервера","Luna","Sol","Astra"],"default":"По настройкам сервера"},
     {"key":"depth","label":"Глубина поиска","type":"select","options":["Кратко","Обычно","Подробно"],"default":"Обычно","hint":"До 1, 3 или 5 поисковых запросов соответственно. Расходуются квоты модели и поиска."},
-    {"key":"build","label":"Собирать Python-проекты на сервере","type":"bool","default":false,"hint":"Требует разрешения сервера. Синтаксическая проверка и упаковка .pyz без запуска проекта."}
+    {"key":"build","label":"Собирать проект на сервере","type":"bool","default":false,"hint":"Sol и OpenCode: Rust, C, C++, Go, Python, Java и другие доступные SDK. Выход — sources.zip и при успехе build.zip."},
+    {"key":"article","label":"Публиковать исследования в Telegraph","type":"bool","default":false,"hint":"Публичная страница доступна всем по ссылке. Выключите для личных тем: тогда результат придёт текстом в чат."}
   ],
   "actions":[{"id":"check","label":"Проверить сервер"},{"id":"test","label":"Отправить тест в Telegram"},{"id":"status","label":"Последнее задание"},{"id":"research","label":"Исследовать тему"},{"id":"develop","label":"Разработать проект"}]
 }

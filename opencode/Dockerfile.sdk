@@ -1,0 +1,10 @@
+FROM debian:trixie-slim
+ARG EXTRA_PACKAGES=""
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates build-essential cmake ninja-build pkg-config git file unzip zip \
+    python3 python3-pip python3-venv python3-dev cargo rustc golang-go \
+    nodejs npm node-typescript default-jdk-headless maven libssl-dev libsqlite3-dev \
+    lua5.4 ruby php-cli $EXTRA_PACKAGES && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/bin/python3 /usr/local/bin/python
+ENV GOTOOLCHAIN=local CARGO_NET_OFFLINE=true PIP_NO_INDEX=1 npm_config_offline=true \
+    CARGO_BUILD_JOBS=2 GOMAXPROCS=2 MAKEFLAGS=-j2

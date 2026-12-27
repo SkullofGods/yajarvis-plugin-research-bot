@@ -87,7 +87,7 @@ def configure():
     elif provider=='router':
         cfg['web_key']=secret('RouterCheap Web без ограничения моделей (пусто — основной)',old.get('web_key')) or cfg['model_key']
     else:raise Failure('Проверьте название поискового сервиса')
-    cfg['build']=ask('Разрешить сборку Python .pyz? y/n','y' if old.get('build') else 'n')=='y'
+    cfg['build']=ask('Разрешить сборку проектов? y/n','y' if old.get('build') else 'n')=='y'
     cfg['poll']=True;cfg['hourly_limit']=10
     for name in ('open_fallback','opencode'):
         cfg[name]=old.get(name,False)
