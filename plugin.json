@@ -1,0 +1,16 @@
+{
+  "id":"research-bot","name":"Исследователь · Telegram","version":"1.0.0","api":1,"kind":"lua","main":"main.lua","category":"productivity","icon":"icon.svg","min_core":"0.11.3",
+  "description":"Голосовые задания «исследуй» и «разработай». Свой сервер выполняет работу и отправляет отчёт или проект через Telegram.",
+  "provides":["commands"],"permissions":["commands","network"],
+  "network_allow":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"],
+  "settings":[
+    {"key":"ip","label":"Внутренний IPv4 сервера","type":"text","hint":"WireGuard или доверенная сеть, порт 18766. Без http:// и порта.","required":true},
+    {"key":"token","label":"Токен очереди","type":"password","hint":"Сгенерирован установщиком. Не вставляйте сюда ключ модели, SSH или токен Telegram.","required":true},
+    {"key":"owner","label":"Разрешённый голос (имя или ID)","type":"text","hint":"Рекомендуется. Пустое поле разрешает платные задания любому рядом с колонкой. Нужна функция «Узнавать по голосу»."},
+    {"key":"target","label":"Куда отправлять","type":"select","options":["Лично","В группу"],"default":"Лично"},
+    {"key":"model","label":"Модель для голосовых задач","type":"select","options":["По настройкам сервера","Luna","Sol","Astra"],"default":"По настройкам сервера"},
+    {"key":"depth","label":"Глубина поиска","type":"select","options":["Кратко","Обычно","Подробно"],"default":"Обычно","hint":"До 1, 3 или 5 поисковых запросов соответственно. Расходуются квоты модели и поиска."},
+    {"key":"build","label":"Собирать Python-проекты на сервере","type":"bool","default":false,"hint":"Требует разрешения сервера. Синтаксическая проверка и упаковка .pyz без запуска проекта."}
+  ],
+  "actions":[{"id":"check","label":"Проверить сервер"},{"id":"test","label":"Отправить тест в Telegram"},{"id":"status","label":"Последнее задание"},{"id":"research","label":"Исследовать тему"},{"id":"develop","label":"Разработать проект"}]
+}

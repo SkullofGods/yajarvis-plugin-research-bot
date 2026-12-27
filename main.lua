@@ -1,0 +1,61 @@
+local last
+local function trim(s) return type(s)=='string' and s:match('^%s*(.-)%s*$') or '' end
+local function address(ip)
+  local a,b,c,d=ip:match('^(%d+)%.(%d+)%.(%d+)%.(%d+)$')
+  if not a then return end
+  for _,n in ipairs({a,b,c,d}) do
+    if #n>3 or tostring(tonumber(n))~=n or tonumber(n)>255 then return end
+  end
+  if a=='10' or a=='192' and b=='168' or a=='172' and tonumber(b)>=16 and tonumber(b)<=31 then
+    return 'http://'..ip..':18766/v1/request'
+  end
+end
+local function submit(op,topic,target,model)
+  local s=jarvis.settings
+  local url=address(trim(s.ip))
+  if not url or trim(s.token)=='' then return 'Настройте адрес и токен исследователя.' end
+  if topic and (#topic>3500 or trim(topic)=='') then return 'Уточните задание, до 3500 байт.' end
+  local data={op=op,topic=topic,target=target or (s.target=='В группу' and 'group' or 'dm'),
+    model=model or ({Luna='luna',Sol='sol',Astra='astra'})[s.model] or 'default',
+    depth=({['Кратко']=1,['Подробно']=5})[s.depth] or 3,build=op=='develop' and s.build==true,
+    id=op=='status' and last or nil}
+  local ok,r=pcall(jarvis.fetch,url,{method='POST',timeout_ms=3500,headers={Authorization='Bearer '..trim(s.token),
+    ['Content-Type']='application/json'},body=jarvis.json.encode(data)})
+  if not ok then return 'Сервер не ответил. Проверьте статус перед повтором.' end
+  if r.status==403 then return 'Проверьте токен очереди и адрес колонки в VPN.' end
+  local valid,obj=pcall(jarvis.json.decode,r.body)
+  if not valid or type(obj)~='table' or type(obj.message)~='string' then return 'Неверный ответ сервера.' end
+  if r.ok and obj.id and topic then last=obj.id end
+  jarvis.status(obj.message)
+  return obj.message
+end
+local function command(text,ctx)
+  local op,topic
+  for _,v in ipairs({{'исследуй','research'},{'разработай','develop'}}) do
+    if text==v[1] or text:sub(1,#v[1]+1)==v[1]..' ' then op=v[2];topic=trim(text:sub(#v[1]+1)) end
+  end
+  if text=='статус исследования' or text=='статус разработки' then op='status' end
+  if not op then return nil end
+  local owner=trim(jarvis.settings.owner)
+  local sp=ctx and ctx.speaker
+  if owner~='' and (not sp or not sp.confident or (owner~=sp.id and jarvis.norm(owner)~=jarvis.norm(sp.name or ''))) then
+    return 'Не удалось подтвердить голос владельца.'
+  end
+  if op=='status' then return submit(op) end
+  local target,model
+  for _,v in ipairs({{'в группу','group'},{'в беседу','group'},{'в личку','dm'}}) do
+    if topic:sub(-#v[1]-1)==' '..v[1] then target=v[2];topic=trim(topic:sub(1,-#v[1]-2));break end
+  end
+  for _,v in ipairs({{'луна','luna'},{'сол','sol'},{'астра','astra'}}) do
+    local prefix='через '..v[1]..' '
+    if topic:sub(1,#prefix)==prefix then model=v[2];topic=trim(topic:sub(#prefix+1));break end
+  end
+  return submit(op,topic,target,model)
+end
+return {command=command,configure=function() last=nil end,panel_action=function(r)
+  if r.action=='research' or r.action=='develop' then
+    if r.step~='topic' then return {prompt={step='topic',type='text',label='Введите задание'}} end
+    return {message=submit(r.action,trim(r.value))}
+  end
+  return {message=submit(r.action)}
+end}

@@ -1,0 +1,7 @@
+dist/
+__pycache__/
+*.db*
+*.env
+config.json
+*.zip
+*.pyz

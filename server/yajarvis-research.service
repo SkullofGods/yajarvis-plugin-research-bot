@@ -1,0 +1,25 @@
+[Unit]
+Description=YaJarvis Research Bot
+After=network-online.target docker.service yajarvis-vault.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=/opt/yajarvis-research
+ExecStart=/usr/bin/python3 -I -B -u /opt/yajarvis-research/start.py
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+MemoryMax=160M
+MemorySwapMax=0
+CPUQuota=35%
+TasksMax=12
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
