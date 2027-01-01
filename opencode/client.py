@@ -77,23 +77,30 @@ def artifact():
 
 if __name__=='__main__':
     interactive=sys.argv[1]=='terminal'
+    task={} if interactive else json.loads(sys.stdin.read(100000))
+    report=task.get('report') is True
     settings={'model':'routercheap/gpt-6.2-sol','snapshots':False,'providers':{'routercheap':{
         'name':'RouterCheap','package':'@opencode/ai/providers/openai-compatible',
         'settings':{'baseURL':'http://127.0.0.1:18768/v1','apiKey':'isolated'},
         'models':{'gpt-6.2-sol':{'name':'GPT 6.2 Sol'}}}}}
     if not interactive:
+        tools=('read','edit') if report else ('read','edit','glob','grep','shell')
         settings['permissions']=[{'action':'*','resource':'*','effect':'deny'}]+[
-            {'action':name,'resource':'*','effect':'allow'} for name in ('read','edit','glob','grep','shell')]
+            {'action':name,'resource':'*','effect':'allow'} for name in tools]
     home=pathlib.Path('/tmp/home');config=home/'.config/opencode/opencode.json'
     config.parent.mkdir(parents=True,exist_ok=True);config.write_text(json.dumps(settings))
     with Local(('127.0.0.1',18768),Relay) as proxy:
         threading.Thread(target=proxy.serve_forever,daemon=True).start()
         if interactive:
             raise SystemExit(subprocess.call(['opencode','--standalone']))
-        task=json.loads(sys.stdin.read(80000))
         result=subprocess.run(['opencode','run','--standalone','--model','routercheap/gpt-6.2-sol',task['prompt']],
             stdin=subprocess.DEVNULL,stdout=sys.stderr,timeout=365)
         if result.returncode:raise SystemExit(1)
+        if report:
+            path=pathlib.Path('/project/report.md')
+            if path.is_symlink() or not path.is_file() or path.stat().st_size>80000:raise SystemExit(2)
+            print(json.dumps({'report':path.read_text(encoding='utf-8')},ensure_ascii=False))
+            raise SystemExit(0)
         files=collect()
         if not files:raise SystemExit(2)
         limit=False

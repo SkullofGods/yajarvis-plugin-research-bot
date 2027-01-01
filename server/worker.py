@@ -21,14 +21,11 @@ import urllib.parse
 import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from report import Failure, Formatted, messages, research
 
 ROUTER = 'https://router.cheap/v1/'
 MODELS = {'luna':'gpt-6-luna', 'sol':'gpt-6.2-sol', 'astra':'gpt-6.3-astra'}
 MODES = {'research':'Исследование', 'develop':'Разработка', 'test':'Тест'}
-
-
-class Failure(Exception):
-    """Only fixed user-facing messages may leave this boundary."""
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -68,7 +65,8 @@ class Telegram:
 
     def send(self, chat, text, file=None):
         if not file:
-            return self.call('sendMessage',{'chat_id':chat,'text':text[:3800],
+            return self.call('sendMessage',{'chat_id':chat,'text':str(text) if isinstance(text,Formatted) else text[:3800],
+                **({'parse_mode':'HTML'} if isinstance(text,Formatted) else {}),
                 'link_preview_options':{'is_disabled':True}},timeout=20)
         name,content=file
         boundary=secrets.token_hex(20)
@@ -146,21 +144,12 @@ def compiled_zip(items):
     return buf.getvalue()
 
 
-def chunks(text):
-    while text:
-        if len(text)<=3500:yield text;break
-        pos=text.rfind('\n',0,3500)
-        if pos<1000:pos=text.rfind(' ',0,3500)
-        if pos<1000:pos=3500
-        yield text[:pos];text=text[pos:].lstrip()
-
-
 def article(topic,text):
     nodes=[]
     for line in text.splitlines():
         if not line.strip():continue
         tag='h4' if line.startswith('#') else 'p'
-        line=line.lstrip('# ').strip()
+        line=line.lstrip('# ').strip().replace('**','')
         if line.startswith(('https://','http://')) and not re.search(r'\s',line):
             nodes.append({'tag':'p','children':[{'tag':'a','attrs':{'href':line},'children':[line]}]})
         else:nodes.append({'tag':tag,'children':[line]})
@@ -233,13 +222,30 @@ def code_project(topic,notes,build):
     except (ValueError,OSError,AttributeError):raise Failure('OpenCode не вернул проект') from None
 
 
+def code_report(prompt,context):
+    # Older project-only runners reject this packet (no topic field).
+    body=dict(context,факты=list(context['факты']))
+    while body['факты']:
+        payload=json.dumps({'report':prompt,'context':body},ensure_ascii=False).encode()+b'\n'
+        if len(payload)<73000:break
+        body['факты'].pop()
+    else:raise Failure('Слишком большой контекст статьи')
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(475);s.connect('/run/yajarvis-code/job.sock');s.sendall(payload)
+            with s.makefile('rb') as f:value=json.loads(f.read(100001))
+        if isinstance(value.get('report'),str):return value['report']
+    except (ValueError,OSError,AttributeError):pass
+    raise Failure('OpenCode не вернул доклад')
+
+
 def sources_for(config,query):
     if config.get('tavily'):
         result=post('https://api.tavily.com/search',{'query':query[:390],'max_results':6,
             'include_raw_content':True,'search_depth':'basic'},'Tavily',config['tavily'],30)
     else:
         result=post(ROUTER+'web/search',{'q':query[:400],'num':6,'content':{
-            'pages':4,'mode':'relevant','format':'text','max_chars_per_page':4000}},
+            'pages':4,'mode':'relevant','format':'text','max_chars_per_page':5000}},
             'RouterCheap Web',config['web_key'],30)
     for row in result.get('results',[])[:6]:
         url=str(row.get('url','')).split('#',1)[0]
@@ -251,7 +257,7 @@ def sources_for(config,query):
         text=(row.get('raw_content') or content or row.get('snippet') or '').strip()
         if text:
             yield {'url':url,'title':str(row.get('title',''))[:200].replace('\n',' '),
-                   'date':str(row.get('published_at') or '')[:32],'text':text[:3000]}
+                   'date':str(row.get('published_at') or '')[:32],'text':text[:5000]}
 
 
 class Agent:
@@ -266,7 +272,7 @@ class Agent:
                'Не заявляй о запуске кода, доступе к секретам или проверках, которые не выполнялись. ')
         data=post(ROUTER+'chat/completions',{'model':self.model,'stream':False,'max_completion_tokens':limit,
             'messages':[{'role':'system','content':rules+system},
-                        {'role':'user','content':json.dumps(context,ensure_ascii=False)}]},'RouterCheap',self.key,150)
+                         {'role':'user','content':json.dumps(context,ensure_ascii=False)}]},'RouterCheap',self.key,150)
         try: result=data['choices'][0]['message']['content'].strip()
         except (KeyError,IndexError,TypeError,AttributeError):result=''
         if not result:raise Failure('Модель не вернула текст')
@@ -293,48 +299,23 @@ class Agent:
             state='Исходники и сборка' if built else 'Сборка не удалась, приложены исходники' if job['build'] else 'Исходники'
             if limit and not built:state='Сборка превысила 10 МБ или 128 файлов. Только исходники'
             return f'{state} · {title}',output
-        queries=[topic[:390]]
-        if depth>1:
-            stage('план поиска')
-            plan=self.ask('Предложи до четырёх поисковых запросов, по одному на строку. Разные аспекты, '
-                          'первичные источники и проверка возражений. Никаких вступлений.',topic,550)
-            for q in plan.splitlines():
-                q=re.sub(r'^[\s*#\d.\-)]+','',q)[:390]
-                if q and q not in queries and len(queries)<depth:queries.append(q)
-        docs={};failures=[];use_open=False
-        for i,q in enumerate(queries):
-            if len(docs)>=18:break
-            stage(f'поиск {i+1} из {len(queries)}')
-            try:
-                results=list(sources_for(self.config,q)) if not use_open else []
-            except Failure as e:
-                failures.append(str(e));results=[]
-                if self.config.get('open_fallback') and 'HTTP 403' in str(e):use_open=True
-            if use_open:results=open_sources(q)
-            for row in results:
-                if row['url'] not in docs and len(docs)<18:
-                    row['id']=len(docs)+1;docs[row['url']]=row
-        if not docs and job['op']=='research':
-            raise Failure(failures[0] if failures else 'Поиск не дал источников')
-        rows=list(docs.values());notes=[]
-        for i in range(0,len(rows),6):
-            stage(f'анализ источников {i+1}–{min(i+6,len(rows))}')
-            notes.append(self.ask('Сопоставь сведения, даты и противоречия. Сохраняй ссылки [id] из поля id. '
-                                  'Разделяй факты и предположения. Не копируй большие цитаты.',
-                                  {'задача':topic,'источники':rows[i:i+6]},1600))
-        stage('итоговый анализ')
-        summary=self.ask('Подготовь содержательный отчёт: вывод в начале, аргументы, альтернативы, ограничения и практические шаги. '
-                         'Ставь [номер] у фактов по переданным заметкам, не придумывай URL. Если источников нет, прямо укажи это.',
-                         {'запрос':topic,'заметки':notes},4000)
-        links='\n'.join(f"[{d['id']}] {d['title']} {d['date']}\n{d['url']}" for d in rows)
-        report=f'# {topic}\n\n{summary}\n\n## Источники ({len(rows)})\n{links}\n'
-        if failures:report+='\nОшибки части поиска: '+', '.join(sorted(set(failures)))
-        if use_open:
-            report+='\nРезервный поиск: Википедия, OpenAlex и Crossref.'
+        use_open=False
+        def find(query):
+            nonlocal use_open
+            if not use_open:
+                try:
+                    yield from sources_for(self.config,query)
+                    return
+                except Failure as exc:
+                    if not self.config.get('open_fallback') or 'HTTP 403' not in str(exc):raise
+                    use_open=True
+            yield from open_sources(query)
+        writer=code_report if self.config.get('opencode') and job['model']=='sol' else None
+        report=research(topic,depth,self.ask,find,stage,writer)
         if job.get('article'):
             stage('публикация Telegraph')
-            try:return topic[:160]+'\n'+article(topic,report.split('\n',1)[1]),[]
-            except (Failure,KeyError,TypeError,ValueError,AttributeError):report='Telegraph недоступен.\n\n'+report
+            try:report+='\n\nTelegraph: '+article(report.splitlines()[0].lstrip('# '),report.split('\n',1)[1])
+            except (Failure,KeyError,TypeError,ValueError,AttributeError):report+='\n\nTelegraph недоступен.'
         return report,[]
 
 
@@ -366,7 +347,7 @@ class Jobs:
         model=data.get('model','default')
         if model=='default':model=self.config['default']
         if model not in self.config['models']:raise Failure('Модель не разрешена на сервере')
-        depth=data.get('depth',3)
+        depth=data.get('depth',5)
         if depth not in (1,3,5):raise Failure('Недопустимая глубина')
         build=data.get('build') is True and op=='develop'
         if build and not self.config.get('build'):raise Failure('Сборка выключена на сервере')
@@ -395,7 +376,7 @@ class Jobs:
                 if files:
                     for i,(name,body) in enumerate(files):self.bot.deliver(chat,summary if i==0 else '',(name,body))
                 else:
-                    for part in chunks(summary):self.bot.deliver(chat,part)
+                    for part in messages(summary):self.bot.deliver(chat,part)
             stage('доставлено')
         except Exception as error:
             message=str(error) if isinstance(error,Failure) else 'внутренняя ошибка'

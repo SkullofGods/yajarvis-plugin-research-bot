@@ -1,8 +1,8 @@
 {
-  "id":"research-bot","name":"Исследователь · Telegram","version":"1.2.0","api":1,"kind":"lua","main":"main.lua","category":"productivity","icon":"icon.svg","min_core":"0.11.9",
+  "id":"research-bot","name":"Исследователь · Telegram","version":"1.3.0","api":1,"kind":"lua","main":"main.lua","category":"productivity","icon":"icon.svg","min_core":"0.11.9",
   "command_prefixes":["исследуй","разработай"],"dictate_commands":true,
   "description":"Голосовые задания «исследуй» и «разработай». Свой сервер выполняет работу и отправляет отчёт или проект через Telegram.",
-  "provides":["commands"],"permissions":["commands","network"],
+  "provides":["commands"],"permissions":["commands","network","dialog","timers"],
   "network_allow":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"],
   "settings":[
     {"key":"ip","label":"Внутренний IPv4 сервера","type":"text","hint":"WireGuard или доверенная сеть, порт 18766. Без http:// и порта.","required":true},
@@ -10,7 +10,7 @@
     {"key":"owner","label":"Разрешённый голос (имя или ID)","type":"text","hint":"Рекомендуется. Пустое поле разрешает платные задания любому рядом с колонкой. Нужна функция «Узнавать по голосу»."},
     {"key":"target","label":"Куда отправлять","type":"select","options":["Лично","В группу"],"default":"Лично"},
     {"key":"model","label":"Модель для голосовых задач","type":"select","options":["По настройкам сервера","Luna","Sol","Astra"],"default":"По настройкам сервера"},
-    {"key":"depth","label":"Глубина поиска","type":"select","options":["Кратко","Обычно","Подробно"],"default":"Обычно","hint":"До 1, 3 или 5 поисковых запросов соответственно. Расходуются квоты модели и поиска."},
+    {"key":"depth","label":"Глубина исследования","type":"select","options":["Кратко","Обычно","Подробно"],"default":"Подробно","hint":"До 1, 3 или 5 поисковых запросов. Проверка материалов, анализ и редактура расходуют квоты модели. Доклад приходит текстом в Telegram."},
     {"key":"build","label":"Собирать проект на сервере","type":"bool","default":false,"hint":"Sol и OpenCode: Rust, C, C++, Go, Python, Java и другие доступные SDK. Выход — sources.zip и при успехе build.zip."},
     {"key":"article","label":"Публиковать исследования в Telegraph","type":"bool","default":false,"hint":"Публичная страница доступна всем по ссылке. Выключите для личных тем: тогда результат придёт текстом в чат."}
   ],

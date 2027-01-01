@@ -15,7 +15,7 @@ jobs:
           lua5.4 test.lua
           python3 -B server/test_worker.py
           zip -j jarvis-plugin.zip main.lua plugin.json icon.svg
-          zip -r server.zip install.ps1 README.md server opencode
-          gh release create "$GITHUB_REF_NAME" jarvis-plugin.zip server.zip --verify-tag --generate-notes
+          zip -r server.zip install.ps1 update.ps1 README.md server opencode
+          gh release create "$GITHUB_REF_NAME" jarvis-plugin.zip server.zip yajarvis-0.11.9-dictation.patch --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
