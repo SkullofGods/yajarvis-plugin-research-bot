@@ -33,6 +33,8 @@ local function submit(op,topic,target,model)
   return obj.message
 end
 local function command(text,ctx)
+  if type(text)~='string' then return nil end
+  text=trim(jarvis.normalize(text)):gsub('^пожалуйста%s+','')
   local op,topic
   for _,v in ipairs({{'исследуй','research'},{'разработай','develop'}}) do
     if text==v[1] or text:sub(1,#v[1]+1)==v[1]..' ' then op=v[2];topic=trim(text:sub(#v[1]+1)) end
@@ -41,21 +43,38 @@ local function command(text,ctx)
   if not op then return nil end
   local owner=trim(jarvis.settings.owner)
   local sp=ctx and ctx.speaker
-  if owner~='' and (not sp or not sp.confident or (owner~=sp.id and jarvis.norm(owner)~=jarvis.norm(sp.name or ''))) then
+  if owner~='' and (type(sp)~='table' or sp.confident~=true or (owner~=sp.id and jarvis.norm(owner)~=jarvis.norm(sp.name or ''))) then
     return 'Не удалось подтвердить голос владельца.'
   end
   if op=='status' then return submit(op) end
+  topic=topic:gsub('^пожалуйста%s+','')
   local target,model
   for _,v in ipairs({{'в группу','group'},{'в беседу','group'},{'в личку','dm'}}) do
+    if topic==v[1] then topic='';break end
     if topic:sub(-#v[1]-1)==' '..v[1] then target=v[2];topic=trim(topic:sub(1,-#v[1]-2));break end
   end
   for _,v in ipairs({{'луна','luna'},{'сол','sol'},{'астра','astra'}}) do
     local prefix='через '..v[1]..' '
+    if topic==trim(prefix) then topic='';break end
     if topic:sub(1,#prefix)==prefix then model=v[2];topic=trim(topic:sub(#prefix+1));break end
+  end
+  if topic=='' or topic=='пожалуйста' then
+    return op=='research' and 'Повторите «исследуй» вместе с темой.' or 'Повторите «разработай» вместе с заданием.'
   end
   return submit(op,topic,target,model)
 end
-return {command=command,configure=function() last=nil end,panel_action=function(r)
+local function voice_command(req)
+  -- Старые ядра передают голос владельца только в обычный command(text, ctx).
+  if type(req)~='table' or req.source~='assistant' or type(req.text)~='string'
+      or (req.phrase~='исследуй' and req.phrase~='разработай')
+      or (trim(jarvis.settings.owner)~='' and type(req.speaker)~='table') then
+    return {status='declined'}
+  end
+  local text=jarvis.normalize(req.text)
+  if text:match('^%S+')~=req.phrase then return {status='declined'} end
+  return {status='handled',answer=command(text,req)}
+end
+return {command=command,voice_command=voice_command,configure=function() last=nil end,panel_action=function(r)
   if r.action=='research' or r.action=='develop' then
     if r.step~='topic' then return {prompt={step='topic',type='text',label='Введите задание'}} end
     return {message=submit(r.action,trim(r.value))}

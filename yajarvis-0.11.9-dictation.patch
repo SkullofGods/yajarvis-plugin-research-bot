@@ -1,0 +1,273 @@
+diff --git a/jarvis/core/src/classic_voice.rs b/jarvis/core/src/classic_voice.rs
+index 01834be..67d459f 100644
+--- a/jarvis/core/src/classic_voice.rs
++++ b/jarvis/core/src/classic_voice.rs
+@@ -281,7 +281,10 @@ impl Classic {
+         }).collect();
+         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(history),gemini_pool,proxy,prompt_access:context_access});
+         rt.spawn(async move {
+-            let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
++            // Classic receives its first transcript only after VAD closes the recording.
++            let long_commands = actor.prompt_access.is_none() && context.host.dictation_prefix(None).is_some();
++            let pause = if long_commands { silence_s.max(2.5) } else { silence_s };
++            let mut vad=Capture::boosted(pause,initial_background,boost_db);
+             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
+             let mut tasks=tokio::task::JoinSet::new();
+             let mut hearing=tokio::task::JoinSet::<(u64, Recognition)>::new();
+@@ -499,6 +502,12 @@ impl Classic {
+                             actor.interrupted.store(true,Ordering::SeqCst);
+                         }
+                         for utt in finished {
++                            if long_commands && utt.len() >= 16000 * 45 {
++                                stream.take();
++                                actor.dialog.finish_turn("Достигнут лимит записи Classic. Задание не отправлено.");
++                                actor.dialog.request_close();
++                                break 'input;
++                            }
+                             crate::lat::mark("конец фразы (VAD)");
+                             if single_reply {
+                                 actor.dialog.block_followups();
+@@ -615,6 +624,15 @@ impl Classic {
+         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
+             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
+         let command = command.as_str();
++        if context.host.dictation_prefix(Some(command)).is_some() {
++            let speaker = context.tools.wait_session_speaker(Duration::from_millis(600)).await;
++            let (owner, answer) = context.host.voice_prefix_with_speaker(command, speaker.as_ref()).await
++                .unwrap_or_else(|| ("плагин".into(), "Задание не отправлено. Проверьте голосовой доступ и голос владельца.".into()));
++            self.dialog.annotate(&owner, &answer);
++            self.speak(context, &answer, generation).await?;
++            self.dialog.finish_turn("");
++            return Ok(());
++        }
+         if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{
+             self.dialog.annotate("колонки",&answer);
+             self.speak(context,&answer,generation).await?;
+diff --git a/jarvis/core/src/engine.rs b/jarvis/core/src/engine.rs
+index c943c06..9d6a40a 100644
+--- a/jarvis/core/src/engine.rs
++++ b/jarvis/core/src/engine.rs
+@@ -1374,6 +1374,11 @@ fn note_settled(finalized: bool, since: Duration, quiet: Duration) -> bool {
+     since >= Duration::from_millis(stable) && quiet >= Duration::from_millis(1000)
+ }
+ 
++fn plugin_dictation_settled(prefix_only: bool, since: Duration, quiet: Duration) -> bool {
++    let gap = Duration::from_millis(if prefix_only { 5000 } else { 2500 });
++    since >= gap && quiet >= gap
++}
++
+ fn command_settled_ex(
+     schedule: fastcmd::AliceSchedule,
+     is_stop: bool,
+@@ -5489,6 +5494,8 @@ impl Engine {
+         let mut pre_checked = 0i64;
+         let mut pre_checked_text = String::new();
+         let mut pre_muted = false;
++        let mut dictation_prefix = None;
++        let mut dictation_started = None;
+         let converse_epoch = self.speech_epoch.load(Ordering::SeqCst);
+         let opening_at = wake_at;
+         let mut ready_at = Instant::now();
+@@ -6157,7 +6164,11 @@ impl Engine {
+                 self.leds.keep_alive();
+             }
+             let deferred = &x.dialog().deferred;
+-            if !waiting_for_reply && !deferred.rendering() && !deferred.delivery_grace() && session_stuck_silent(
++            // Batch STT produces no transcript until VAD ends. A busy microphone
++            // must not expire at the 15-second unanswered-wake deadline.
++            let hearing = x.dialog().speech_age().is_some_and(|age| age < Duration::from_secs(6))
++                && ready_at.elapsed() < Duration::from_secs(180);
++            if !hearing && !waiting_for_reply && !deferred.rendering() && !deferred.delivery_grace() && session_stuck_silent(
+                 by_word,
+                 answered,
+                 speaking || whispering,
+@@ -6264,7 +6275,12 @@ impl Engine {
+                     pre_checked = id;
+                     pre_checked_text.clone_from(&text);
+                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
+-                    let should_pre_mute = self.timers.stopwatch.command(&command).is_some()
++                    dictation_prefix = if recipient.is_none() { self.host.dictation_prefix(Some(&command)) } else { None };
++                    if dictation_prefix.is_some() {
++                        dictation_started.get_or_insert_with(Instant::now);
++                        x.dialog().allow_followups();
++                    } else { dictation_started = None; }
++                    let should_pre_mute = dictation_prefix.is_some() || self.timers.stopwatch.command(&command).is_some()
+                         || crate::multiroom::house::matches(&command)
+                         || self.tools.local_vacuum_room(&command)
+                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
+@@ -6290,13 +6306,25 @@ impl Engine {
+                 }
+                 let quiet_for = self.st.lock().unwrap().last_loud.map(|time| time.elapsed()).unwrap_or(Duration::MAX);
+                 let finalized = x.dialog().user_finalized();
+-                let dictating = crate::multiroom::house::dictating(&command);
+-                let settled = if dictating {
++                let plugin = dictation_prefix.is_some();
++                let dictating = plugin || crate::multiroom::house::dictating(&command);
++                let settled = if let Some(prefix) = &dictation_prefix {
++                    let quiet = quiet_for.min(x.dialog().speech_age().unwrap_or(Duration::MAX));
++                    plugin_dictation_settled(crate::plugins::command_text(&command) == *prefix, since, quiet)
++                } else if dictating {
+                     note_settled(finalized, since, quiet_for)
+                 } else {
+                     command_settled_stop(schedule, is_stop, urgent_stop, finalized, since, quiet_for)
+                 };
+                 x.dialog().hold_dictation(id, dictating && !settled);
++                if plugin && !settled {
++                    if dictation_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(180)) {
++                        events.ended("idle");
++                        close(&sess);
++                        return None; // Never submit a truncated paid job.
++                    }
++                    continue;
++                }
+                 if let Some(crate::plugins::Runtime::Process(owner)) = &recipient && !is_stop
+                     && (finalized || note_settled(false, since, quiet_for)) {
+                     // Only the requesting plugin gets this transcript. Never retry as a generic command.
+@@ -6328,12 +6356,12 @@ impl Engine {
+                     checked = id;
+                     checked_text.clone_from(&text);
+                     let local = self.tools.speaker_handles(&command);
+-                    if !is_stop && !local && x.dialog().tool_called_on_turn(id) {
++                    if !plugin && !is_stop && !local && x.dialog().tool_called_on_turn(id) {
+                         if pre_muted {
+                             x.dialog().unmute();
+                             pre_muted = false;
+                         }
+-                    } else if let Some(question) = question.filter(|_| !local) {
++                    } else if let Some(question) = question.filter(|_| !local && !plugin) {
+                         pre_muted = false;
+                         x.dialog().annotate("уточнение", question);
+                         x.dialog().finish_for_readback();
+@@ -6343,7 +6371,15 @@ impl Engine {
+                             log::info!("уточнение команды: {error}");
+                         }
+                     } else {
+-                        match self.handle_with_phrase(&x, &text, "модель", &wake_phrase, &p, &speaker_slot) {
++                        let result = if plugin {
++                            let speaker = self.rt.block_on(speaker_slot.wait(Duration::from_millis(600)));
++                            let (route, answer) = self.rt.block_on(self.host.voice_prefix_with_speaker(&command, speaker.as_ref()))
++                                .unwrap_or_else(|| ("плагин".into(), "Задание не отправлено. Проверьте голосовой доступ и голос владельца.".into()));
++                            x.dialog().annotate(&route, &answer);
++                            x.dialog().finish_for_readback();
++                            HandleResult::DoneSayIsolated(answer)
++                        } else { self.handle_with_phrase(&x, &text, "модель", &wake_phrase, &p, &speaker_slot) };
++                        match result {
+                             HandleResult::Pass => {
+                                 if pre_muted {
+                                     x.dialog().unmute();
+@@ -10618,6 +10654,16 @@ end}"#).unwrap();
+         assert!(!super::deferred_quiet(true, Some(ms(1500))));
+     }
+ 
++    #[test]
++    fn plugin_dictation_needs_both_silence_and_stable_text() {
++        let ms = super::Duration::from_millis;
++        assert!(!super::plugin_dictation_settled(true, ms(3000), ms(3000)));
++        assert!(super::plugin_dictation_settled(true, ms(5000), ms(5000)));
++        assert!(!super::plugin_dictation_settled(false, ms(45000), ms(100)));
++        assert!(!super::plugin_dictation_settled(false, ms(500), ms(5000)));
++        assert!(super::plugin_dictation_settled(false, ms(2500), ms(2500)));
++    }
++
+     #[test]
+     fn dictation_waits_for_a_second_sentence() {
+         let ms = super::Duration::from_millis;
+diff --git a/jarvis/core/src/plugins/mod.rs b/jarvis/core/src/plugins/mod.rs
+index 62648db..e5f1331 100644
+--- a/jarvis/core/src/plugins/mod.rs
++++ b/jarvis/core/src/plugins/mod.rs
+@@ -449,6 +449,8 @@ pub struct Manifest {
+     pub wake_phrase: String,
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     pub command_prefixes: Vec<String>,
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    pub dictate_commands: bool,
+     pub id: String,
+     pub name: String,
+     pub version: String,
+diff --git a/jarvis/core/src/plugins/wake_access.rs b/jarvis/core/src/plugins/wake_access.rs
+index cebc435..05adf18 100644
+--- a/jarvis/core/src/plugins/wake_access.rs
++++ b/jarvis/core/src/plugins/wake_access.rs
+@@ -114,9 +114,25 @@ impl Host {
+         self.save_voice_access(&mut g, id, state)
+     }
+ 
++    // The same explicit prefix grant is required for both waiting and delivery.
++    pub(crate) fn dictation_prefix(&self, text: Option<&str>) -> Option<String> {
++        let text = text.map(super::command_text);
++        let g = self.inner.lock().unwrap();
++        g.state.iter().find_map(|(id, state)| {
++            let p = g.plugins.get(id)?;
++            if !state.enabled || !p.manifest.dictate_commands || !p.rt.as_ref().is_some_and(Runtime::running) { return None; }
++            state.approved_prefixes.iter().find(|s| p.manifest.command_prefixes.contains(s)
++                && text.as_ref().is_none_or(|t| starts_with_phrase(t,s))).cloned()
++        })
++    }
++
+     /// The caller already has a transcript. Do not start STT or forward the audio.
+     pub async fn voice_prefix_command(&self, text: &str) -> Option<(String, String)> {
+-        let text = crate::fastcmd::norm_text(text);
++        self.voice_prefix_with_speaker(text, None).await
++    }
++
++    pub(crate) async fn voice_prefix_with_speaker(&self, text: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<(String, String)> {
++        let text = super::command_text(text);
+         let (id, prefix, owner) = {
+             let g = self.inner.lock().unwrap();
+             g.state.iter().find_map(|(id, state)| {
+@@ -128,7 +144,9 @@ impl Host {
+                 Some((id.clone(), prefix.clone(), p.rt.as_ref().filter(|rt| rt.running())?.clone()))
+             })?
+         };
+-        let reply = owner.request("voice.command", json!({"source":"assistant","phrase":prefix,"text":text}),
++        let mut request = json!({"source":"assistant","phrase":prefix,"text":text});
++        if let Some(speaker) = speaker { request["speaker"] = json!(speaker); }
++        let reply = owner.request("voice.command", request,
+             std::time::Duration::from_secs(15)).await;
+         match reply {
+             Ok(v) if v["status"] == "declined" => None,
+@@ -167,7 +185,7 @@ mod tests {
+             let path = dir.join("plugins").join(id);
+             std::fs::create_dir_all(&path).unwrap();
+             std::fs::write(path.join("plugin.json"), json!({"id":id,"name":id,"kind":"lua","category":"fun",
+-                "main":"main.lua","wake_phrase":word,"command_prefixes":["включи песню"],"permissions":["commands"],"provides":["stt","local_stt"]}).to_string()).unwrap();
++                "main":"main.lua","wake_phrase":word,"dictate_commands":true,"command_prefixes":["включи песню"],"permissions":["commands"],"provides":["stt","local_stt"]}).to_string()).unwrap();
+             std::fs::write(path.join("main.lua"), r#"return {
+                 transcribe=function(req) return {text="команда"} end,
+                 voice_command=function(req) return {status="handled",answer=req.text} end
+@@ -189,14 +207,19 @@ mod tests {
+         assert_eq!(r["answer"], "трек");
+         assert!(host.command("трек").await.is_none());
+         let prefixes = vec!["включи песню".to_string()];
++        assert!(host.dictation_prefix(None).is_none());
+         assert!(host.voice_prefix_command("включи песню лето").await.is_none());
+         host.set_voice_prefixes("music", prefixes.clone()).unwrap();
++        assert!(host.dictation_prefix(Some("Джарвис, включи песню Лето")).is_some());
++        assert!(host.dictation_prefix(Some("включи песнюшку")).is_none());
++        assert!(host.dictation_prefix(Some("скажи включи песню")).is_none());
+         assert!(host.set_voice_prefixes("other", prefixes).is_err());
+         assert_eq!(host.voice_prefix_command("включи песню Лето").await,
+             Some(("music".into(), "включи песню лето".into())));
+         assert!(host.voice_prefix_command("включи свет").await.is_none());
+         assert!(host.voice_prefix_command("включи песнюшку").await.is_none());
+         host.set_voice_prefixes("music", Vec::new()).unwrap();
++        assert!(host.dictation_prefix(None).is_none());
+         assert!(host.voice_prefix_command("включи песню лето").await.is_none());
+         host.set_wake_access("music", None).unwrap();
+         assert!(host.wake_recipient(&music).is_none());
+diff --git a/jarvis/core/src/session.rs b/jarvis/core/src/session.rs
+index 28e80ed..8d8ed50 100644
+--- a/jarvis/core/src/session.rs
++++ b/jarvis/core/src/session.rs
+@@ -816,6 +816,10 @@ impl Dialog {
+         self.st.lock().unwrap().last_speech.is_some()
+     }
+ 
++    pub(crate) fn speech_age(&self) -> Option<Duration> {
++        self.st.lock().unwrap().last_speech.map(|at| at.elapsed())
++    }
++
+     pub fn heard_input_since(&self, since: Instant) -> bool {
+         self.st.lock().unwrap().last_input.is_some_and(|at| at >= since)
+     }
